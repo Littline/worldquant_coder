@@ -9,9 +9,13 @@ check_simulated.py —— 拉平台全部达标的 simulated 因子 → 本地�
 重新拉取 → 落盘 → 重算相关性,绝不复用上次的候选快照。
 
 流程:
-1. 分页拉 GET /users/self/alphas?limit=100&offset={i}&status=UNSUBMITTED
-   &is.sharpe>=1.25&is.fitness>=1&order=-dateCreated&hidden=false
-   ('>' 需编码为 %3E,与网页端请求一致)
+1. 按自然月分窗拉取达标 simulated 因子(UNSUBMITTED/Sharpe≥1.25/Fitness≥1/未隐藏):
+   GET /users/self/alphas?limit=100&offset={i}&status=UNSUBMITTED
+   &dateCreated>=窗口起点&dateCreated<窗口终点&is.sharpe>=1.25&is.fitness>=1
+   &order=-dateCreated&hidden=false('>' '<' 需编码为 %3E/%3C,时区 -05:00)
+   ——平台对 offset 有上限(实测 >1000 会失败),所以按月切窗(左闭右开,不重不漏),
+   单月仍超 1000 条时对半细分窗口;先探全时间段总数,逐月回溯收满即停,
+   --months N 可限定只拉最近 N 个自然月
 2. checks 复验:alpha 的 checks 里任一项 result=FAIL 即淘汰,只保留每一项都是
    PASS/PENDING 的(被剔除的仍登记进快照并标注原因,便于追溯)
 3. 拉 ACTIVE 基准的日收益(PnL 本地缓存),逐个候选拉日收益(缓存)并算
@@ -33,12 +37,15 @@ check_simulated.py —— 拉平台全部达标的 simulated 因子 → 本地�
 确要重试,请手动编辑 wq_workspace/submit_log.jsonl 删掉对应行。
 
 用法:
-    python scripts/check_simulated.py
+    python scripts/check_simulated.py            # 自动按月回溯,收齐全部达标因子
+    python scripts/check_simulated.py --months 3 # 只拉最近 3 个自然月
 """
 
+import argparse
 import json
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 from wq_common import (
     BASE,
@@ -61,33 +68,132 @@ from wq_common import (
 )
 
 PAGE_SIZE = 100        # 平台单页条数(与 GET /users/self/alphas 的 limit=100 一致)
+OFFSET_LIMIT = 1000    # 平台 offset 上限:实测 >1000 会失败(按月切窗,超限再细分)
+MAX_SPLIT_DEPTH = 8    # 窗口对半细分最大递归深度(月→半月→…,8 层已到小时级)
+SCAN_FLOOR = datetime(2020, 1, 1)   # 自动回溯兜底下限,防 API 异常导致无限回溯
+TZ_EST = timezone(timedelta(hours=-5))   # 与平台 dateCreated 一致的 EST(-05:00)
 DAILY_PICK = 2         # 每天只提最优 1-2 个(SKILL.md §4.3 红线,与 submit_daily 一致)
 TABLE_SHOW = 20        # 表格最多显示多少条(完整清单看 simulated_pool.jsonl)
 SUBMIT_TIMEOUT = 900   # 单次提交校验最长等待(秒)
 
 
 # ---------------------------------------------------------------------------
-# [1] 拉取:平台 simulated 因子(每次运行全新拉取)与 ACTIVE 基准
+# [1] 拉取:平台 simulated 因子(按月分窗,每次运行全新拉取)与 ACTIVE 基准
 # ---------------------------------------------------------------------------
 
-def fetch_simulated(bs):
-    """分页拉取全部符合门槛的 simulated alpha(UNSUBMITTED/Sharpe≥1.25/Fitness≥1/未隐藏)。"""
-    all_alphas, offset = [], 0
-    while True:
-        url = (f"{BASE}/users/self/alphas?limit={PAGE_SIZE}&offset={offset}"
-               f"&status=UNSUBMITTED&is.sharpe%3E={SHARPE_MIN:g}&is.fitness%3E={FITNESS_MIN:g}"
-               f"&order=-dateCreated&hidden=false")
-        r = bs.get(url)
+def sim_list_url(start_iso, end_iso, offset):
+    """达标 simulated alpha 列表的单页 URL。
+
+    start_iso/end_iso 非空时附加 dateCreated 左闭右开时间窗(仿网页端请求:
+    dateCreated>=窗口起点 & dateCreated<窗口终点);'>' '<' 编码为 %3E/%3C。
+    """
+    url = (f"{BASE}/users/self/alphas?limit={PAGE_SIZE}&offset={offset}"
+           f"&status=UNSUBMITTED&is.sharpe%3E={SHARPE_MIN:g}&is.fitness%3E={FITNESS_MIN:g}"
+           f"&order=-dateCreated&hidden=false")
+    if start_iso:
+        url += f"&dateCreated%3E={start_iso}"
+    if end_iso:
+        url += f"&dateCreated%3C{end_iso}"
+    return url
+
+
+def est_iso(dt):
+    """EST(-05:00)时间戳字符串,与平台 dateCreated 的时区偏移保持一致。"""
+    return dt.strftime("%Y-%m-%dT%H:%M:%S") + "-05:00"
+
+
+def month_windows_iter(months=None, today=None):
+    """从当前自然月往前产出 (start, end) 月窗口(EST 墙上时间,左闭右开,从新到旧)。
+
+    months=None:一直回溯,由调用方在收齐总数/兜底下限处停止;
+    months=N:最多回溯 N 个自然月(即使当月为空也照常回溯)。
+    """
+    today = today or datetime.now(TZ_EST).replace(tzinfo=None)
+    y, m, emitted = today.year, today.month, 0
+    while ((months is None or emitted < max(1, months))
+           and datetime(y, m, 1) >= SCAN_FLOOR):
+        start = datetime(y, m, 1)
+        ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+        yield start, datetime(ny, nm, 1)
+        emitted += 1
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+
+
+def fetch_window(bs, start, end, depth=0):
+    """拉取 [start, end) 时间窗内全部达标 alpha;窗口总量超 offset 上限时对半细分。
+
+    平台对 /users/self/alphas 的 offset 有上限(实测 >1000 会失败),因此:
+    - 先探该窗口的 count;count > OFFSET_LIMIT 且还能细分 → 对半成两个子窗递归
+    - 达到 MAX_SPLIT_DEPTH 仍超限 → 按能拉的最大量拉取并警告可能截断
+    """
+    r = bs.get(sim_list_url(est_iso(start), est_iso(end), 0))
+    r.raise_for_status()
+    data = r.json()
+    total = data.get("count", 0)
+    if total > OFFSET_LIMIT:
+        if depth >= MAX_SPLIT_DEPTH:
+            print(f"      [警告] {start:%Y-%m-%d} ~ {end:%Y-%m-%d} 共 {total} 条,"
+                  f"已达最大细分深度仍超 {OFFSET_LIMIT},可能有截断")
+            total = OFFSET_LIMIT   # 尽最大可能拉取:offset 最多到 900,绝不打 >1000 的请求
+        else:
+            mid = start + (end - start) / 2
+            print(f"      [窗口过大] {start:%Y-%m-%d} ~ {end:%Y-%m-%d} 共 {total} 条"
+                  f" > {OFFSET_LIMIT},对半细分 …")
+            return (fetch_window(bs, start, mid, depth + 1)
+                    + fetch_window(bs, mid, end, depth + 1))
+    out = data.get("results", [])
+    offset = PAGE_SIZE
+    while offset < total:   # count ≤ 1000 时 offset 最大只到 900,不会触发平台上限
+        r = bs.get(sim_list_url(est_iso(start), est_iso(end), offset))
         r.raise_for_status()
-        data = r.json()
-        total = data.get("count", 0)
-        batch = data.get("results", [])
-        all_alphas.extend(batch)
-        offset += PAGE_SIZE
-        print(f"      已拉取 {min(len(all_alphas), total)}/{total} …")
-        if not batch or offset >= total:
+        batch = r.json().get("results", [])
+        if not batch:
             break
-    return all_alphas
+        out.extend(batch)
+        offset += PAGE_SIZE
+    return out
+
+
+def probe_total(bs):
+    """不带时间窗探一次全时间段达标因子总数(offset=0 单次请求,不会触发上限)。"""
+    r = bs.get(sim_list_url(None, None, 0))
+    r.raise_for_status()
+    return r.json().get("count", 0)
+
+
+def fetch_simulated(bs, months=None):
+    """按月分窗拉取全部达标 simulated alpha(UNSUBMITTED/Sharpe≥1.25/Fitness≥1/未隐藏)。
+
+    - 先探全时间段总数 total,再从当前月往前逐月拉取、按 id 去重,
+      收满 total 即停(months=None 时);当前月偏少/个别月为空也不会提前漏拉
+    - --months N 则固定回溯 N 个自然月(可能只收到部分)
+    - 返回按 dateCreated 新→旧排序的 alpha 列表
+    """
+    total = probe_total(bs)
+    if not total:
+        return []
+    scope = "全时间段" if months is None else f"最近 {months} 个自然月"
+    print(f"      达标因子共 {total} 个,按月分窗拉取(范围:{scope};"
+          f"offset 上限 {OFFSET_LIMIT},超限自动细分)")
+
+    collected = {}
+    for start, end in month_windows_iter(months):
+        got = fetch_window(bs, start, end)
+        for a in got:
+            aid = a.get("id")
+            if aid:
+                collected[aid] = a   # 左闭右开理论上不重,按 id 去重做保险
+        print(f"      {start:%Y-%m}:{len(got)} 个,累计 {len(collected)}/{total}")
+        if len(collected) >= total:
+            break
+    else:
+        if months is None and len(collected) < total:
+            print(f"      [提示] 已回溯到 {SCAN_FLOOR:%Y-%m} 仍差 {total - len(collected)} 个"
+                  f"(平台计数与分页可能略有出入;如需继续请调大 --months)")
+
+    out = list(collected.values())
+    out.sort(key=lambda a: a.get("dateCreated") or "", reverse=True)
+    return out
 
 
 def fetch_active_basis(bs):
@@ -363,12 +469,18 @@ def submit_one(bs, cand):
 
 
 def main():
+    ap = argparse.ArgumentParser(
+        description="拉平台达标 simulated 因子 → 算可过性 → 命令行选号提交")
+    ap.add_argument("--months", type=int, default=None,
+                    help="只回溯最近 N 个自然月(默认自动:逐月回溯直到收齐全时间段达标因子)")
+    args = ap.parse_args()
+
     ensure_workspace()
     bs = BrainSession()
 
-    print("[1/4] 分页拉取全部符合要求的 simulated 因子"
-          "(UNSUBMITTED,Sharpe≥1.25,Fitness≥1,未隐藏)…")
-    alphas = fetch_simulated(bs)
+    print("[1/4] 按月分窗拉取全部符合要求的 simulated 因子"
+          "(UNSUBMITTED,Sharpe≥1.25,Fitness≥1,未隐藏;offset>1000 平台会失败)…")
+    alphas = fetch_simulated(bs, args.months)
     if not alphas:
         print("      平台当前没有符合条件的 alpha,结束。")
         return
