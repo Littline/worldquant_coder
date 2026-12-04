@@ -28,10 +28,13 @@ check_simulated.py —— 拉平台全部达标的 simulated 因子 → 本地�
    (提交可过性),与 mine.py 里"池内相关"的含义不同;date_created 是平台
    的创建时间,created_at 是本地落盘时间
 5. 打印推荐表格(universe 小者优先 → Fitness 降序,★标建议项),命令行输入
-   编号选择要提交的因子(回车 = ★推荐前 2 个),逐个人工确认 y/N 后提交,
-   轮询到 ACTIVE 或失败(打印 checks 失败项),追加 submit_log.jsonl;
-   每提交成功一个,立即把其日收益并入基准、重算剩余候选相关性并刷新快照,
-   后续候选按最新基准复检后才继续提交
+   编号选择要提交的因子(回车 = ★推荐前 2 个);提交前先调平台预检
+   GET /alphas/{id}/check(不真正提交):is.checks 里任一项 result=FAIL
+   (如 SELF_CORRELATION 0.9077 > 0.7)就跳过并记入 submit_log.jsonl ——
+   平台与本地自相关校验规则有出入,以平台预检为准;全部 PASS 才人工确认
+   y/N 后提交,轮询到 ACTIVE 或失败(打印 checks 失败项),追加
+   submit_log.jsonl;每提交成功一个,立即把其日收益并入基准、重算剩余候选
+   相关性并刷新快照,后续候选按最新基准复检后才继续提交
 
 已提交过(含失败)的 alpha 不再推荐——同一个 alpha 再提大概率挂在同一个 check;
 确要重试,请手动编辑 wq_workspace/submit_log.jsonl 删掉对应行。
@@ -56,6 +59,7 @@ from wq_common import (
     SIMULATED_POOL_PATH,
     SUBMIT_LOG_PATH,
     BrainSession,
+    _retry_after_seconds,
     alpha_failed_checks,
     append_jsonl,
     ensure_workspace,
@@ -75,6 +79,7 @@ TZ_EST = timezone(timedelta(hours=-5))   # 与平台 dateCreated 一致的 EST(-
 DAILY_PICK = 2         # 每天只提最优 1-2 个(SKILL.md §4.3 红线,与 submit_daily 一致)
 TABLE_SHOW = 20        # 表格最多显示多少条(完整清单看 simulated_pool.jsonl)
 SUBMIT_TIMEOUT = 900   # 单次提交校验最长等待(秒)
+PREFLIGHT_ROUNDS = 20  # 平台预检(/alphas/{id}/check)最多等待轮数(校验生成中会先返回空体)
 
 
 # ---------------------------------------------------------------------------
@@ -436,8 +441,47 @@ def choose_picks(eligible):
 
 
 # ---------------------------------------------------------------------------
-# [4] 提交(与 submit_daily.py 同款:人在环,轮询到 ACTIVE 或失败)
+# [4] 提交(人在环:平台预检 → 人工确认 → 提交轮询)
 # ---------------------------------------------------------------------------
+
+def preflight_check(bs, alpha_id):
+    """提交前平台预检:GET /alphas/{id}/check(不真正提交),以平台校验为准。
+
+    平台与本地自相关校验规则有出入,本地 corr<0.70 只是预测,这里让平台把
+    is.checks 正式跑一遍:任一项 result=FAIL(如 SELF_CORRELATION)即视为
+    不能提交。校验在后台生成时接口会先返回空体/PENDING,按 Retry-After 礼貌等待。
+
+    返回 (checks, fails):
+    - checks 非空 = 校验已完成;fails = 其中 result=FAIL 的项(需全部通过才提交)
+    - checks 为 None = 预检本身失败/超时(接口异常、等不出结果)
+    """
+    for _ in range(PREFLIGHT_ROUNDS):
+        r = bs.get(f"{BASE}/alphas/{alpha_id}/check")
+        if r.status_code != 200:
+            print(f"      [预检] HTTP {r.status_code}:{r.text[:120]}")
+            return None, None
+        if not r.text.strip():
+            time.sleep(_retry_after_seconds(r, default=float(POLL_INTERVAL)))
+            continue
+        data = r.json()
+        checks = ((data.get("is") or {}).get("checks") or []) + (data.get("checks") or [])
+        if not checks or any(c.get("result") == "PENDING" for c in checks):
+            time.sleep(_retry_after_seconds(r, default=float(POLL_INTERVAL)))
+            continue
+        return checks, [c for c in checks if c.get("result") == "FAIL"]
+    return None, None
+
+
+def _fmt_check(c):
+    """单条 check 的紧凑展示:名字(值/限值):结果,如 SELF_CORRELATION(0.9077/0.7):FAIL。"""
+    name, res = c.get("name", "?"), c.get("result", "?")
+    val, lim = c.get("value"), c.get("limit")
+    if val is not None and lim is not None:
+        return f"{name}({val}/{lim}):{res}"
+    if val is not None:
+        return f"{name}({val}):{res}"
+    return f"{name}:{res}"
+
 
 def submit_one(bs, cand):
     """POST /alphas/{id}/submit,轮询到 ACTIVE 或失败;返回 (result, fails)。"""
@@ -540,6 +584,40 @@ def main():
               f"Turnover={_fmt(cand.get('turnover'))}  universe={cand.get('universe')}  "
               f"neutralization={cand.get('neutralization')}  "
               f"对ACTIVE相关={cand.get('max_corr_in_pool')}")
+
+        # 平台预检(GET /alphas/{id}/check,不真正提交):平台与本地自相关校验规则
+        # 有出入,以平台为准 —— is.checks 任一项 FAIL 就不浪费这次提交
+        checks, pre_fails = preflight_check(bs, cand["alpha_id"])
+        if checks is None:
+            print("    [预检失败] 平台预检超时/接口异常,跳过该候选(未提交)。")
+            append_jsonl(SUBMIT_LOG_PATH, {
+                "alpha_id": None,   # 不记 alpha_id:下次运行仍可再被推荐
+                "skipped_alpha_id": cand["alpha_id"],
+                "expression": cand.get("expression"),
+                "result": "PREFLIGHT_ERROR",
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            continue
+        if pre_fails:
+            print(f"    ❌ 平台预检未通过({len(checks)} 项中 {len(pre_fails)} 项 FAIL,未提交):")
+            for c in pre_fails:
+                print(f"       - {_fmt_check(c)}")
+            if any(c.get("name") == "SELF_CORRELATION" for c in pre_fails):
+                print("       → 自相关超标:换数据角色/换分母重构,别改中性化硬凑(§避坑⑤)")
+            append_jsonl(SUBMIT_LOG_PATH, {
+                "alpha_id": cand["alpha_id"],   # 预检 FAIL 的下次不再自动推荐(政策同提交失败)
+                "expression": cand.get("expression"),
+                "universe": cand.get("universe"),
+                "region": cand.get("region"),
+                "sharpe": cand.get("sharpe"),
+                "fitness": cand.get("fitness"),
+                "result": "PREFLIGHT_FAIL",
+                "fails": [_fmt_check(c) for c in pre_fails],
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            continue
+        print(f"    ✅ 平台预检通过({len(checks)} 项 checks 全部 PASS)")
+
         try:
             ans = input("    确认提交这个 alpha 进 Challenge?[y/N] ").strip().lower()
         except EOFError:

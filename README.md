@@ -47,7 +47,7 @@ python scripts/check_score.py
 | `bootstrap.py` | 认证自检;分页拉 `/data-fields`(USA/TOP3000/delay1/EQUITY)与 `/operators`,按 category 汇总写 `wq_workspace/arsenal_usa.json`,打印武器库摘要与关键算子解锁情况。tier 升级后重跑。 |
 | `mine.py` | 读武器库,按 SKILL.md §③ 公开骨架做「分子 × 分母(close/assets/equity/cap/sales)× 窗口(63/126/252)× 分组(industry/subindustry)」笛卡尔积;K=2 并发回测、8s 轮询;过三道门且与池内相关 <0.9 的入 `pool.jsonl`。`--limit N` 控制本次条数(默认 20)。Ctrl-C 安全,再跑即续。 |
 | `submit_daily.py` | 拉你已 ACTIVE 的 alpha 做基准,对池内未提交候选算最大相关;只推荐 corr<0.70 的,按 universe 小优先 + Fitness 降序取前 2;**逐个人工确认**后提交,轮询到 ACTIVE 或打印失败 checks(如 SELF_CORRELATION),记录 `submit_log.jsonl`。 |
-| `check_simulated.py` | 每次运行按自然月分窗直接拉平台上全部达标 simulated 因子(UNSUBMITTED / Sharpe≥1.25 / Fitness≥1 / 未隐藏;平台 offset>1000 会失败,故按月切窗、单窗超限自动对半细分,`--months N` 限定最近 N 个月),拉取后先做 checks 复验(任一项 FAIL 即淘汰,只留全 PASS/PENDING);以 pool 同款格式覆盖写 `simulated_pool.jsonl`;对 ACTIVE 基准(同 region)算 `max_abs_corr` 得 `max_corr_in_pool`;打印推荐表格后**命令行输入编号选号**,逐个人工确认提交;每提交成功一个即并入基准、重算剩余候选相关性并刷新快照。因每提交一个因子平台相关性基准都会变,所以每次运行都重新拉取重算。 |
+| `check_simulated.py` | 每次运行按自然月分窗直接拉平台上全部达标 simulated 因子(UNSUBMITTED / Sharpe≥1.25 / Fitness≥1 / 未隐藏;平台 offset>1000 会失败,故按月切窗、单窗超限自动对半细分,`--months N` 限定最近 N 个月),拉取后先做 checks 复验(任一项 FAIL 即淘汰,只留全 PASS/PENDING);以 pool 同款格式覆盖写 `simulated_pool.jsonl`;对 ACTIVE 基准(同 region)算 `max_abs_corr` 得 `max_corr_in_pool`;打印推荐表格后**命令行输入编号选号**;选号后先调 `GET /alphas/{id}/check` 平台预检(**不真正提交**,is.checks 任一项 FAIL 即跳过并记 log——平台与本地自相关校验规则有出入,以平台为准),全部 PASS 才逐个人工确认提交;每提交成功一个即并入基准、重算剩余候选相关性并刷新快照。因每提交一个因子平台相关性基准都会变,所以每次运行都重新拉取重算。 |
 | `check_score.py` | 查 `GET /competitions/challenge`(嵌套 `leaderboard` 结构),打印 score/level/rank 与距下一等级差距。 |
 | `wq_common.py` | 四个脚本共享的模块:凭证读取、认证会话(401 自动重认证一次、429 按 Retry-After 退避)、分页、PnL→日收益(带缓存)、Pearson 相关等。 |
 
