@@ -44,7 +44,7 @@ MAX_CONCURRENCY = 2        # K=2 并发回测上限(账号级硬限制,绝不绕
 
 SHARPE_MIN = 1.25          # 提交硬门槛 1:Sharpe ≥ 1.25
 FITNESS_MIN = 1.0          # 提交硬门槛 2:Fitness ≥ 1.0
-CORR_SUBMIT_MAX = 0.68     # 提交硬门槛 3:对已 ACTIVE 集合自相关 < 0.7(≥0.75 必被挡)
+CORR_SUBMIT_MAX = 0.67     # 提交硬门槛 3:对已 ACTIVE 集合自相关 < 0.7(≥0.75 必被挡)
 CORR_POOL_MAX = 0.90       # 入池(本地 keeper 库)去重阈值:池内多样性用,比提交线宽松
 
 # 工作目录:所有运行时产物统一放这里(脚本自动创建,不污染仓库)
