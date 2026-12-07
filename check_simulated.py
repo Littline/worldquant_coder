@@ -15,7 +15,8 @@ check_simulated.py —— 拉平台全部达标的 simulated 因子 → 本地�
    &order=-dateCreated&hidden=false('>' '<' 需编码为 %3E/%3C,时区 -05:00)
    ——平台对 offset 有上限(实测 >1000 会失败),所以按月切窗(左闭右开,不重不漏),
    单月仍超 1000 条时对半细分窗口;先探全时间段总数,逐月回溯收满即停,
-   --months N 可限定只拉最近 N 个自然月
+   --months N 可限定只拉最近 N 个自然月;--startdate/--enddate 可指定精确时间窗
+   (enddate 当天包含,超限同样自动细分),日志会显示当前时间段还剩多少个因子可供提交
 2. checks 复验:alpha 的 checks 里任一项 result=FAIL 即淘汰,只保留每一项都是
    PASS/PENDING 的(被剔除的仍登记进快照并标注原因,便于追溯)
 3. 拉 ACTIVE 基准的日收益(PnL 本地缓存),逐个候选拉日收益(缓存)并算
@@ -42,6 +43,10 @@ check_simulated.py —— 拉平台全部达标的 simulated 因子 → 本地�
 用法:
     python scripts/check_simulated.py            # 自动按月回溯,收齐全部达标因子
     python scripts/check_simulated.py --months 3 # 只拉最近 3 个自然月
+    python scripts/check_simulated.py --startdate 2026-11-01 --enddate 2026-11-30
+    python check_simulated.py --startdate 2026-11-01 --enddate 2026-11-30
+                                                 # 只拉指定时间段(enddate 当天包含),
+                                                 # 日志显示该时间段还剩多少个因子可提交
 """
 
 import argparse
@@ -105,6 +110,23 @@ def sim_list_url(start_iso, end_iso, offset):
 def est_iso(dt):
     """EST(-05:00)时间戳字符串,与平台 dateCreated 的时区偏移保持一致。"""
     return dt.strftime("%Y-%m-%dT%H:%M:%S") + "-05:00"
+
+
+DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d")
+
+
+def parse_date(s):
+    """命令行日期参数解析:支持 YYYY-MM-DD / YYYY/MM/DD / YYYYMMDD。
+
+    返回当天 00:00 的 naive datetime(EST 墙上时间,与月窗口的口径一致)。
+    """
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(s.strip(), fmt)
+        except ValueError:
+            continue
+    raise argparse.ArgumentTypeError(
+        f"无法识别的日期 {s!r}(支持 YYYY-MM-DD / YYYY/MM/DD / YYYYMMDD)")
 
 
 def month_windows_iter(months=None, today=None):
@@ -517,14 +539,40 @@ def main():
         description="拉平台达标 simulated 因子 → 算可过性 → 命令行选号提交")
     ap.add_argument("--months", type=int, default=None,
                     help="只回溯最近 N 个自然月(默认自动:逐月回溯直到收齐全时间段达标因子)")
+    ap.add_argument("--startdate", type=parse_date, default=None,
+                    help="起始日期 YYYY-MM-DD(EST 墙上时间;与 --enddate 成对使用)")
+    ap.add_argument("--enddate", type=parse_date, default=None,
+                    help="结束日期 YYYY-MM-DD(当天全天包含在内;与 --startdate 成对使用)")
     args = ap.parse_args()
+
+    # 时间段:--startdate/--enddate 成对给出时按精确时间窗拉取(enddate 当天包含,
+    # 内部转成左闭右开的 enddate+1 00:00);都不给则保持原 --months/自动按月回溯
+    if (args.startdate is None) != (args.enddate is None):
+        ap.error("--startdate 与 --enddate 需要成对给出;都不给则按 --months/自动回溯")
+    if args.startdate is not None:
+        if args.months is not None:
+            print("[提示] 已指定 --startdate/--enddate,忽略 --months")
+        start = args.startdate
+        end = args.enddate + timedelta(days=1)   # 左闭右开:enddate 当天全天包含
+        if start >= end:
+            ap.error(f"--startdate {args.startdate:%Y-%m-%d} 必须早于 "
+                     f"--enddate {args.enddate:%Y-%m-%d}")
+        period_label = f"{start:%Y-%m-%d}~{args.enddate:%Y-%m-%d}"
+    elif args.months is not None:
+        period_label = f"最近 {args.months} 个自然月"
+    else:
+        period_label = "全时间段"
 
     ensure_workspace()
     bs = BrainSession()
 
-    print("[1/4] 按月分窗拉取全部符合要求的 simulated 因子"
+    print("[1/4] 拉取符合要求的 simulated 因子"
           "(UNSUBMITTED,Sharpe≥1.25,Fitness≥1,未隐藏;offset>1000 平台会失败)…")
-    alphas = fetch_simulated(bs, args.months)
+    if args.startdate is not None:
+        print(f"      时间段 {period_label}(enddate 当天包含),按窗拉取、超限自动细分 …")
+        alphas = fetch_window(bs, start, end)
+    else:
+        alphas = fetch_simulated(bs, args.months)
     if not alphas:
         print("      平台当前没有符合条件的 alpha,结束。")
         return
@@ -549,6 +597,7 @@ def main():
     eligible, excluded = classify(records)
     save_snapshot(records)
     print(f"      快照已写 {SIMULATED_POOL_PATH}(共 {len(records)} 条,整文件覆盖)")
+    print(f"      当前时间段({period_label})还剩 {len(eligible)} 个因子可供提交")
 
     print_table(eligible, excluded)
 
@@ -654,7 +703,7 @@ def main():
             eligible, excluded = classify(records)
             save_snapshot(records)
             print(f"    [基准更新] {cand['alpha_id']} 已并入 ACTIVE 基准并重算,"
-                  f"剩余可提交 {len(eligible)} 条(快照已刷新)")
+                  f"当前时间段({period_label})还剩 {len(eligible)} 个因子可供提交(快照已刷新)")
 
     print(f"\n完成。快照:{SIMULATED_POOL_PATH};提交记录:{SUBMIT_LOG_PATH}")
     print("明天 3AM EDT 刷新后跑 python scripts/check_score.py 核对分数是否上涨。")
