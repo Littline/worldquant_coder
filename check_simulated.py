@@ -505,9 +505,14 @@ def _fmt_check(c):
     return f"{name}:{res}"
 
 
-def submit_one(bs, cand):
-    """POST /alphas/{id}/submit,轮询到 ACTIVE 或失败;返回 (result, fails)。"""
+def submit_one(bs, cand, timeout=None):
+    """POST /alphas/{id}/submit,轮询到 ACTIVE 或失败;返回 (result, fails)。
+
+    timeout:单次提交校验最长等待(秒);None = 用模块默认 SUBMIT_TIMEOUT
+    (auto_submit.py 会传自己的 --timeout,等太久就记 TIMEOUT 返回,由调用方决定续跑)。
+    """
     aid = cand["alpha_id"]
+    timeout = SUBMIT_TIMEOUT if timeout is None else timeout
     r = bs.post(f"{BASE}/alphas/{aid}/submit")
     if r.status_code not in (200, 201):
         print(f"    [提交被拒] HTTP {r.status_code}:{r.text[:200]}")
@@ -528,8 +533,8 @@ def submit_one(bs, cand):
             if "SELF_CORRELATION" in fails or "HIGH_CORRELATION" in fails:
                 print("       → 自相关超标:换数据角色/换分母重构,别改中性化硬凑(§避坑⑤)")
             return "FAIL", fails
-        if time.time() - started > SUBMIT_TIMEOUT:
-            print(f"    [超时] 校验超过 {SUBMIT_TIMEOUT}s 未出结果,请稍后网页端核对")
+        if time.time() - started > timeout:
+            print(f"    [超时] 校验超过 {timeout}s 未出结果,请稍后网页端核对")
             return "TIMEOUT", []
         # PENDING / CHECKING 等中间态:继续轮询
 

@@ -33,6 +33,12 @@ python submit_daily.py
 #    逐个 y/N 确认提交(提交成功后自动重算剩余候选相关性);--months N 只拉最近 N 个月
 python check_simulated.py
 
+# ③'' (可选,全自动档) 从指定时间段自动选号并批量提交,无需人工确认:
+#    --count N 本次最多提交 N 个(预检不过的不计入,自动顺延下一个候选);
+#    单个失败/超时只记 log 不中断,自动提交后续候选;--timeout S 单次校验最长等待;
+#    结束统一打印结果汇总。拿不准先加 --dry-run 只看不提
+python scripts/auto_submit.py --startdate 2026-11-01 --enddate 2026-11-30 --count 2
+
 # ④ 查分:score / level / rank + 距下一等级差距(BRONZE 1000 / SILVER 5000 / GOLD 10000)
 python scripts/check_score.py
 ```
@@ -49,6 +55,7 @@ python scripts/check_score.py
 | `submit_daily.py` | 拉你已 ACTIVE 的 alpha 做基准,对池内未提交候选算最大相关;只推荐 corr<0.70 的,按 universe 小优先 + Fitness 降序取前 2;**逐个人工确认**后提交,轮询到 ACTIVE 或打印失败 checks(如 SELF_CORRELATION),记录 `submit_log.jsonl`。 |
 | `check_simulated.py` | 每次运行按自然月分窗直接拉平台上全部达标 simulated 因子(UNSUBMITTED / Sharpe≥1.25 / Fitness≥1 / 未隐藏;平台 offset>1000 会失败,故按月切窗、单窗超限自动对半细分,`--months N` 限定最近 N 个月),拉取后先做 checks 复验(任一项 FAIL 即淘汰,只留全 PASS/PENDING);以 pool 同款格式覆盖写 `simulated_pool.jsonl`;对 ACTIVE 基准(同 region)算 `max_abs_corr` 得 `max_corr_in_pool`;打印推荐表格后**命令行输入编号选号**;选号后先调 `GET /alphas/{id}/check` 平台预检(**不真正提交**,is.checks 任一项 FAIL 即跳过并记 log——平台与本地自相关校验规则有出入,以平台为准),全部 PASS 才逐个人工确认提交;每提交成功一个即并入基准、重算剩余候选相关性并刷新快照。因每提交一个因子平台相关性基准都会变,所以每次运行都重新拉取重算。 |
 | `check_score.py` | 查 `GET /competitions/challenge`(嵌套 `leaderboard` 结构),打印 score/level/rank 与距下一等级差距。 |
+| `auto_submit.py` | 全自动档:复用 `check_simulated.py` 的拉取/复验/算相关/预检/提交逻辑,按推荐排序(universe 小优先 → Fitness 降序)自动选号,**跳过人工确认**直接提交。`--startdate/--enddate`(成对,enddate 当天含)或 `--months N` 指定范围;`--count N` 控制本次提交个数,单个失败/超时只记 log 不中断、自动换下一个;`--timeout S` 控制单次提交校验最长等待;结束时统一打印结果汇总;`--dry-run` 只看不提;`--daily-cap N` 当天已 ACTIVE 数达上限就停(0=不限)。 |
 | `wq_common.py` | 四个脚本共享的模块:凭证读取、认证会话(401 自动重认证一次、429 按 Retry-After 退避)、分页、PnL→日收益(带缓存)、Pearson 相关等。 |
 
 ## 3. 运行时产物(`wq_workspace/`,自动创建)
@@ -69,7 +76,8 @@ python scripts/check_score.py
 - 并发回测严格 ≤ **K=2**(低 tier 账号级硬上限)
 - 轮询间隔 **8 秒**,不打快
 - **429** 按 `Retry-After` 头退避;**401** 自动重认证一次
-- 提交**永远人工确认**,每天只提最优 **1-2 个**(当天分是平均值,掺弱即降分)
+- 提交**永远人工确认**,每天只提最优 **1-2 个**(当天分是平均值,掺弱即降分)。
+  唯一例外是全自动档 `auto_submit.py`:按 `--count` 无人值守提交,请自行斟酌、先用 `--dry-run` 验证
 
 ## 5. 常见问题
 
